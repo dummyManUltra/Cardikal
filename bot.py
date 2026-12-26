@@ -6150,7 +6150,6 @@ def _reset_pdf_session(user_id: int) -> None:
     _clear_clarify_queue(user_id)
     _clear_pending_edit(user_id)
     PDF_BUFFER.pop(user_id, None)
-    QUICK.pop(user_id, None)
     _PROGRESS_DIRTY.pop(user_id, None)
     PDF_NAMES.pop(user_id, None)
     AWAITING_NAME.pop(user_id, None)
@@ -6470,23 +6469,8 @@ async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Env: QUIZ_BOT_USERNAME (only that bot's files are accepted).
 # ═══════════════════════════════════════════════════════════════
 QUIZ_BOT_USERNAME = os.environ.get("QUIZ_BOT_USERNAME", "TheQuizicianBot").lstrip("@")
-QUICK             = {}   # user_id -> the lecture PDF being set up
-QUICK_CAPTIONS = (
-    "افتح على مسؤوليتك الشخصية",
-    "لو لقيت غلطة اعمل نفسك مش واخد بالك",
-    "موسوعة في هيئة PDF",
-    "نفس عميق",
-    "منك لله يا اللي في بالي",
-    "محتوى حصري ومؤلم",
-    "اضغط هنا لتدمير ما تبقى من خلايا مخك",
-    "المادة دي محتاجة معجزة مش PDF",
-    "I put the 'pro' in procrastination.",
-    "Never put off till tomorrow what you can do the day after tomorrow.",
-)
-
 def _quick_dir(user_id: int) -> str:
     return os.path.join(BRANDING_BASE_DIR, str(user_id), "quick")
-WAITING_LECTURE   = {}   # user_id -> zip bytes, until the student has pressed Start here
 
 def _unpack_lecture(raw: bytes, user_id: int):
     img_dir = _quick_dir(user_id)
@@ -6494,9 +6478,10 @@ def _unpack_lecture(raw: bytes, user_id: int):
     os.makedirs(img_dir, exist_ok=True)
     with zipfile.ZipFile(BytesIO(raw)) as zf:
         data = json.loads(zf.read("lecture.json").decode("utf-8"))
-        if "template.pdf" in zf.namelist():   # this year's cover + frame
-            with open(os.path.join(img_dir, "template.pdf"), "wb") as f:
-                f.write(zf.read("template.pdf"))
+        for member in ("template.pdf", "cover.jpg", "frame.jpg"):
+            if member in zf.namelist():
+                with open(os.path.join(img_dir, member), "wb") as f:
+                    f.write(zf.read(member))
         for item in data["items"]:
             if item["type"] == "mcq":
                 item["options"] = [f"{string.ascii_uppercase[i]}) {strip_leading_letter_prefix(o)}"
@@ -6507,125 +6492,39 @@ def _unpack_lecture(raw: bytes, user_id: int):
                     with open(path, "wb") as f:
                         f.write(zf.read(item[field]))
                     item[field] = path
-    return data["name"], data["items"]
+    return data["name"], data["items"], bool(data.get("flip"))
 
-async def _begin_import(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
-    """Starts the PDF setup for a waiting lecture. If the student never pressed Start here,
-    Telegram refuses the message and the lecture stays waiting."""
-    raw = WAITING_LECTURE.get(user_id)
-    if raw is None:
-        return
+async def _build_lecture(context: ContextTypes.DEFAULT_TYPE, raw: bytes, user_id: int) -> None:
+    """Builds the PDF and sends it back to the quiz bot, which passes it to the student."""
+    quiz_bot = f"@{QUIZ_BOT_USERNAME}"
     try:
-        await context.bot.send_chat_action(user_id, "typing")
-    except (BadRequest, Forbidden):
-        return
-    WAITING_LECTURE.pop(user_id, None)
-    SLEEPING.discard(user_id)
-    name, items = _unpack_lecture(raw, user_id)
-    template = os.path.join(_quick_dir(user_id), "template.pdf")
-    QUICK[user_id] = {"name": name, "items": items, "step": "choose", "cover": None, "frame": None,
-                      "template": template if os.path.exists(template) else None}
-    await context.bot.send_message(user_id, "حابب تغير الCover والFrame؟", reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("أستخدم الأساسي", callback_data="qk:default")],
-        [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qk:own")],
-    ]))
-
-async def _quick_template(user_id: int, pdf_path: str, st: dict) -> None:
-    """Page 1 of the PDF -> cover, page 2 -> frame."""
-    out = [os.path.join(_quick_dir(user_id), n) for n in ("cover.png", "frame.png")]
-    count, _ = await asyncio.to_thread(_render_pdf_pages, pdf_path, [0, 1], out)
-    st["cover"], st["frame"] = (out[0] if count >= 1 else None), (out[1] if count >= 2 else None)
-
-async def _quick_ask_box(context, user_id: int) -> None:
-    QUICK[user_id]["step"] = "box"
-    await context.bot.send_message(user_id, "صندوق الإجابات: مقلوب ولا عادي؟", reply_markup=InlineKeyboardMarkup([[
-        InlineKeyboardButton("مقلوب", callback_data="qk:flip"),
-        InlineKeyboardButton("عادي", callback_data="qk:normal"),
-    ]]))
-
-async def quick_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-    st = QUICK.get(user_id)
-    action = query.data.split(":")[1]
-    if st and st["step"] == "choose" and action in ("default", "own"):
-        await query.edit_message_reply_markup(reply_markup=None)
-        if action == "own":
-            st["step"] = "files"
-            await context.bot.send_message(user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم")
-            if st["template"]:
-                with open(st["template"], "rb") as f:
-                    await context.bot.send_document(user_id, document=f, filename="template.pdf")
-        else:
-            if st["template"]:
-                await _quick_template(user_id, st["template"], st)
-            await _quick_ask_box(context, user_id)
-    elif st and st["step"] == "box" and action in ("flip", "normal"):
-        st["step"] = "building"
-        await query.edit_message_reply_markup(reply_markup=None)
-        await _quick_build(context, user_id, st, action == "flip")
-    raise ApplicationHandlerStop
-
-async def _quick_dots(context, user_id: int) -> None:
-    msg = await context.bot.send_message(user_id, "حالا يا جميل")
-    for n in (1, 2, 3):
-        await asyncio.sleep(0.8)
-        await msg.edit_text("حالا يا جميل" + " ." * n)
-
-async def _quick_build(context, user_id: int, st: dict, flip: bool) -> None:
-    font = BUNDLED_FONTS["Ramis Arabic"]
-    build = asyncio.create_task(asyncio.to_thread(
-        build_pdf, st["items"], st["name"], font_path=font["regular"], font_bold_path=font["bold"],
-        ak_style="column", ak_flip=flip, show_answers=False,
-        cover_image_path=st["cover"], bg_image_path=st["frame"]))
-    try:
-        await _quick_dots(context, user_id)
-        data = await build
-        safe = re.sub(r"[^\w\s\-]", "", st["name"]).strip().replace(" ", "_") or "lecture"
-        await context.bot.send_document(user_id, document=data, filename=f"{safe}.pdf",
-                                        caption=random.choice(QUICK_CAPTIONS))
-        QUICK.pop(user_id, None)
+        name, items, flip = _unpack_lecture(raw, user_id)
+        folder = _quick_dir(user_id)
+        have = lambda n: os.path.join(folder, n) if os.path.exists(os.path.join(folder, n)) else None
+        cover, frame = have("cover.jpg"), have("frame.jpg")
+        if have("template.pdf"):   # page 1 -> cover, page 2 -> frame
+            out = [os.path.join(folder, n) for n in ("cover.png", "frame.png")]
+            await asyncio.to_thread(_render_pdf_pages, have("template.pdf"), [0, 1], out)
+            cover, frame = have("cover.png"), have("frame.png")
+        font = BUNDLED_FONTS["Ramis Arabic"]
+        data = await asyncio.to_thread(
+            build_pdf, items, name, font_path=font["regular"], font_bold_path=font["bold"],
+            ak_style="column", ak_flip=flip, show_answers=False,
+            cover_image_path=cover, bg_image_path=frame)
+        safe = re.sub(r"[^\w\s\-]", "", name).strip().replace(" ", "_") or "lecture"
+        await context.bot.send_document(quiz_bot, document=data, filename=f"{safe}.pdf", caption=f"pdf:{user_id}")
     except Exception as e:
-        print("QUICK PDF ERROR:", e)
+        print("LECTURE PDF ERROR:", e)
         traceback.print_exc()
-        st["step"] = "choose"
-        await context.bot.send_message(user_id, "⚠️ حصلت مشكلة، ارجع لكويزي ودوس على الزرار تاني.")
-
-class _QuickFilesFilter(filters.MessageFilter):
-    def filter(self, message) -> bool:
-        return QUICK.get(message.chat_id, {}).get("step") == "files"
-
-async def quick_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.message
-    user_id = message.chat_id
-    st, doc = QUICK[user_id], message.document
-    media = message.photo[-1] if message.photo else doc
-    try:
-        is_pdf = bool(doc and doc.mime_type == "application/pdf")
-        slot = "frame" if st["cover"] else "cover"
-        path = os.path.join(_quick_dir(user_id), "own.pdf" if is_pdf else f"own_{slot}.jpg")
-        tg_file = await context.bot.get_file(media.file_id)
-        await tg_file.download_to_drive(path)
-        if is_pdf:
-            await _quick_template(user_id, path, st)
-            await _quick_ask_box(context, user_id)
-        else:
-            st[slot] = path
-            if slot == "frame":
-                await _quick_ask_box(context, user_id)
-    except Exception as e:
-        print("QUICK FILES ERROR:", e)
-        await message.reply_text("⚠️ معرفتش أقرا الملف ده، ابعته تاني.")
-    raise ApplicationHandlerStop
+        await context.bot.send_message(quiz_bot, f"fail:{user_id}")
 
 async def receive_lecture(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         kind, user_id = (update.message.caption or "").split(":")
         if kind == "lecture":
             tg_file = await context.bot.get_file(update.message.document.file_id)
-            WAITING_LECTURE[int(user_id)] = bytes(await tg_file.download_as_bytearray())
-            await _begin_import(context, int(user_id))
+            raw = bytes(await tg_file.download_as_bytearray())
+            context.application.create_task(_build_lecture(context, raw, int(user_id)))
     except Exception as e:
         print("LECTURE IMPORT ERROR:", e)
     raise ApplicationHandlerStop   # never treat the other bot's message as student input
@@ -6633,9 +6532,6 @@ async def receive_lecture(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     SLEEPING.discard(chat_id)
-    if chat_id in WAITING_LECTURE:
-        await _begin_import(context, chat_id)
-        return
     await update.message.reply_text(
         f"{quizzy_block(QUIZZY_WELCOME_ART, random.choice(QUIZZY_WELCOME_LINES))}\n\n"
         "📄 <b>أنا كارديكال، بس تقدر تناديني كاردي 😉 </b>\n\n"
@@ -7200,8 +7096,6 @@ app.add_error_handler(global_error_handler)
 app.add_handler(CommandHandler("start",        start))
 if QUIZ_BOT_USERNAME:
     app.add_handler(MessageHandler(filters.Document.ALL & filters.User(username=QUIZ_BOT_USERNAME), receive_lecture), group=-1)
-app.add_handler(CallbackQueryHandler(quick_button, pattern=r"^qk:"), group=-2)
-app.add_handler(MessageHandler(_QuickFilesFilter() & (filters.PHOTO | filters.Document.PDF | filters.Document.IMAGE), quick_files), group=-2)
 app.add_handler(CommandHandler("c",            commands_cmd))
 app.add_handler(CommandHandler("how_to_use",   how_to_use_cmd))
 app.add_handler(CommandHandler("cancel",       cancel_cmd))
