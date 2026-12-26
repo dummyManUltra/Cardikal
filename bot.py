@@ -8,10 +8,11 @@ import html
 import tempfile
 import traceback
 import asyncio
-import math
 import itertools
 import zlib
 import threading
+import zipfile
+import json
 from io import BytesIO
 
 # ═══════════════════════════════════════════════════════════════
@@ -53,8 +54,7 @@ from io import BytesIO
 
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MessageEntity,
                       BotCommand, MenuButtonCommands, ReplyKeyboardMarkup, KeyboardButton)
-from telegram.error import TimedOut, NetworkError, BadRequest
-from telegram.ext import (
+from telegram.ext import (ApplicationHandlerStop,
     ApplicationBuilder,
     MessageHandler,
     CommandHandler,
@@ -65,6 +65,7 @@ from telegram.ext import (
     AIORateLimiter,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, Forbidden
 
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage, KeepTogether, Flowable, PageBreak, Frame
 from reportlab.lib.styles import ParagraphStyle
@@ -453,7 +454,6 @@ PDF_AK_NUDGE_CM        = {}    # user_id -> float, how many cm to shift the answ
 AWAITING_AK_STYLE      = {}    # user_id -> True, while the /pdf_start setup flow is waiting on the answer-key style choice
 PDF_ZIKR               = {}    # user_id -> bool, print the dhikr above the answer box (absent = on)
 PDF_THEME              = {}    # user_id -> key of THEMES (colour theme); absent = DEFAULT_THEME
-PDF_AK_FLIP            = {}    # user_id -> True/False: answer box upside down (default AK_UPSIDE_DOWN)
 PDF_QNUM_COLOR         = {}    # user_id -> '#RRGGBB' for the question numbers (Q1, Q2…); absent = the theme's own
 AWAITING_QNUM_HEX      = {}    # user_id -> True while waiting for a typed hex colour
 AWAITING_THEME         = {}    # user_id -> True, while the /pdf_start setup flow is waiting on the colour-theme choice
@@ -542,31 +542,6 @@ THEMES = {
     "slate":  _theme("🖤 رمادي", "#1E293B", "#334155",
                      ("#0F172A", "#1E293B", "#475569", "#64748B", "#94A3B8", "#CBD5E1", "#E2E8F0"),
                      ("#F8FAFC", "#CBD5E1")),
-    # ── pastel / gradient-frame friendly themes (pink ↔ blue ↔ lavender frames) ──
-    "blend":  _theme("🌈 وردي × أزرق", "#4B4768", "#C95E96",
-                     ("#3B3558", "#4B4768", "#6A6AA8", "#8585C0", "#A3A3D3", "#C4C4E4", "#E0E0F2"),
-                     ("#F3EFFA", "#D8CCEE"), q_num="#D6659A", sep="#C9B8E8", gk=("#F6F3FB", "#B6A8DA")),
-    "peri":   _theme("🦋 بيريوينكل", "#3A4D8F", "#5B7FCF",
-                     ("#2B3A67", "#3A4D8F", "#5B7FCF", "#7B9AE0", "#9DB4EA", "#C0CEF3", "#DCE5F9"),
-                     ("#F1F5FD", "#C9D6F2"), q_num="#D6659A"),
-    "rose":   _theme("🌸 وردي ناعم", "#9B3C5F", "#D6659A",
-                     ("#7A2E4A", "#9B3C5F", "#D6659A", "#E07FAE", "#EA9DC1", "#F2BCD6", "#F8DCE9"),
-                     ("#FDF2F7", "#F4C6DB"), q_num="#5B7FCF"),
-    "lilac":  _theme("🔮 ليلكي", "#5F4B9A", "#8B72D6",
-                     ("#4C3A7A", "#5F4B9A", "#8B72D6", "#A18BE3", "#B9A8EC", "#D2C6F4", "#E8E1FA"),
-                     ("#F6F3FD", "#D9CFF5"), q_num="#D6659A"),
-    "indigo": _theme("💠 نيلي", "#3730A3", "#4F46E5",
-                     ("#312E81", "#3730A3", "#4F46E5", "#6366F1", "#818CF8", "#A5B4FC", "#C7D2FE"),
-                     ("#EEF2FF", "#C7D2FE"), q_num="#DB2777"),
-    "orchid": _theme("🪻 أوركيد", "#86198F", "#C026D3",
-                     ("#701A75", "#86198F", "#C026D3", "#D946EF", "#E879F9", "#F0ABFC", "#F5D0FE"),
-                     ("#FDF4FF", "#F5D0FE"), q_num="#2563EB"),
-    "mauve":  _theme("🍇 موف", "#6B3463", "#9D4E8F",
-                     ("#4A2545", "#6B3463", "#9D4E8F", "#B565A7", "#C98BBE", "#DDB3D5", "#EED7EA"),
-                     ("#F9F0F8", "#E6C9E1"), q_num="#4F6FC8"),
-    "denim":  _theme("🌌 كحلي", "#243566", "#3B5BA5",
-                     ("#1E2A4A", "#243566", "#3B5BA5", "#5578BF", "#7F9ACF", "#AEC0E3", "#D3DDF2"),
-                     ("#F0F4FB", "#C3D0EA"), q_num="#C2528B"),
 }
 
 def get_theme(key):
@@ -1175,14 +1150,12 @@ def _build_ramis_shaped_font(src: str, dst: str):
         os.replace(tmp, dst)
     return join, forms, lamalef, allah, comp_tab, pua_range
 
-def _init_ramis(medium: str = None, xb: str = None):
-    """Loads the Ramis Arabic engine from ./fonts/ — or from explicit files (a Ramis font the user
-    uploaded through the bot, see _ramis_adopt)."""
+def _init_ramis():
     global RAMIS_READY, RAMIS_XB_READY, _RAMIS_JOIN, _RAMIS_FORMS, _RAMIS_LAMALEF, _RAMIS_ALLAH, _RAMIS_COMP, _RAMIS_PUA
-    src = medium or _find_ramis_weight("medium") or _find_ramis_file() or xb
+    src = _find_ramis_weight("medium") or _find_ramis_file()
     if not src:
-        print(f"Ramis Arabic font not found in {FONTS_DIR} — put RamisArabic-Medium.otf (and the ExtraBold .ttf) "
-              "there, or send the font / a zip of fonts to the bot. Arabic will use the fallback fonts (letters NOT joined).")
+        print("Ramis Arabic font not found — put Ramis_Arabic.otf in ./fonts/ . "
+              "Arabic will use the fallback fonts.")
         return
     try:
         os.makedirs(FONT_BASE_DIR, exist_ok=True)
@@ -1198,9 +1171,7 @@ def _init_ramis(medium: str = None, xb: str = None):
             print("NOTE: no Ramis *Medium* file found in ./fonts/ — choices use "
                   f"{os.path.basename(src)} instead. Drop e.g. RamisArabic-Medium.ttf in ./fonts/ to use Medium.")
         # ExtraBold — questions. Same shaping tables as Medium (same design family), verified below.
-        xb_src = xb or _find_ramis_weight("extrabold")
-        if xb_src and os.path.abspath(xb_src) == os.path.abspath(src):
-            xb_src = None
+        xb_src = _find_ramis_weight("extrabold")
         if xb_src:
             try:
                 stx = os.stat(xb_src)
@@ -1222,67 +1193,7 @@ def _init_ramis(medium: str = None, xb: str = None):
     except Exception as e:
         print(f"Ramis Arabic could not be prepared ({e}) — using the fallback Arabic path.")
 
-MISSING_PACKAGES: list = []
-
-def _startup_dependency_check():
-    """Loud, early warning when a package that Arabic / exports need is missing (e.g. on a fresh host
-    like Railway where only some packages were installed) — instead of silently drawing unjoined Arabic."""
-    import importlib.util as _iu
-    need = {"fontTools": "fonttools", "arabic_reshaper": "arabic-reshaper", "bidi": "python-bidi",
-            "docx": "python-docx", "pptx": "python-pptx", "pdfplumber": "pdfplumber",
-            "pypdfium2": "pypdfium2", "genanki": "genanki", "PIL": "pillow"}
-    missing = [pip for mod, pip in need.items() if _iu.find_spec(mod) is None]
-    MISSING_PACKAGES[:] = missing
-    if missing:
-        print("⚠️ MISSING PACKAGES: " + ", ".join(missing) + "\n   Add them to requirements.txt "
-              "(pip install " + " ".join(missing) + "). Without fonttools the Ramis Arabic engine can't load "
-              "and Arabic comes out with unjoined letters.")
-_startup_dependency_check()
-
 _init_ramis()
-
-_RAMIS_ADOPTED = {"medium": None, "xb": None}   # Ramis files that came from a user upload (not ./fonts/)
-
-def _ramis_weight_of(path: str) -> str:
-    """'xb' for the ExtraBold/heavier faces, else 'medium' (from the file name / internal name)."""
-    names = os.path.basename(path).lower()
-    try:
-        from fontTools.ttLib import TTFont as _FT
-        names += " " + " ".join(n.toUnicode().lower() for n in _FT(path, lazy=True)["name"].names if n.nameID in (1, 2, 4, 6, 16, 17))
-    except Exception:
-        pass
-    return "xb" if any(k in names for k in ("extrabold", "extra bold", "xbold", "-xb", "black", "heavy")) else "medium"
-
-def _ramis_adopt(paths: list) -> bool:
-    """A Ramis font reached the bot by upload (file or zip). If ./fonts/ already gave a working Ramis it
-    is left alone; otherwise the uploaded Medium / ExtraBold become the Arabic engine (and are saved into
-    ./fonts/ when that folder is writable, so they survive a restart). Returns True if Ramis is ready."""
-    global _RAMIS_ADOPTED
-    if RAMIS_READY and not (_RAMIS_ADOPTED["medium"] or _RAMIS_ADOPTED["xb"]):
-        return True
-    for p in paths:
-        if p and os.path.exists(p) and _is_ramis_file(p):
-            _RAMIS_ADOPTED[_ramis_weight_of(p)] = p
-    med, xb = _RAMIS_ADOPTED["medium"], _RAMIS_ADOPTED["xb"]
-    if not (med or xb):
-        return RAMIS_READY
-    keep = {}
-    for key, p in (("medium", med), ("xb", xb)):
-        if not p:
-            continue
-        try:
-            os.makedirs(FONTS_DIR, exist_ok=True)
-            ext = os.path.splitext(p)[1].lower()
-            dst = os.path.join(FONTS_DIR, "RamisArabic-Medium" + ext if key == "medium" else "RamisArabicTRIAL-ExtraBold" + ext)
-            if not os.path.exists(dst):
-                shutil.copyfile(p, dst)
-            keep[key] = dst
-        except Exception as e:
-            print(f"Could not save the Ramis font into ./fonts/ ({e}) — using it from the upload only.")
-            keep[key] = p
-    _GLYPH_PICK_CACHE.clear()
-    _init_ramis(medium=keep.get("medium"), xb=keep.get("xb"))
-    return RAMIS_READY
 
 def _ramis_shape(text: str) -> str:
     """Logical-order Arabic -> logical-order string where every letter is the
@@ -1950,9 +1861,7 @@ def export_keyboard(user_id: int = None):
                               callback_data="theme_pick"),
          InlineKeyboardButton("🕋 Zikr: " + ("✅ on" if PDF_ZIKR.get(user_id, True) else "⬜ off"),
                               callback_data="toggle_zikr")],
-        [InlineKeyboardButton("🔢 لون رقم السؤال", callback_data="qnum_pick"),
-         InlineKeyboardButton("🔄 Box: " + ("⬆️ Upright" if not PDF_AK_FLIP.get(user_id, AK_UPSIDE_DOWN) else "🔃 Flipped"),
-                              callback_data="toggle_flip")],
+        [InlineKeyboardButton("🔢 لون رقم السؤال", callback_data="qnum_pick")],
         [InlineKeyboardButton("🆕 New session", callback_data="new_session"),
          InlineKeyboardButton("🗑 Clear & Cancel", callback_data="clear_pdf")],
     ])
@@ -2225,9 +2134,8 @@ class _AnswerKeyCanvas(_canvas.Canvas):
                  ak_style="grouped", ak_nudge_cm=0.0,
                  ak_right_margin=2*cm, ak_top_margin=2.5*cm,
                  ak_wall_gap_cm=0.5, ak_up_nudge_cm=4.0, ak_box_w=None,
-                 ak_content_box=None, ak_theme=None, ak_zikr=True, ak_scale=1.0, ak_text_scale=1.0, ak_flip=None, **kwargs):
+                 ak_content_box=None, ak_theme=None, ak_zikr=True, ak_scale=1.0, ak_text_scale=1.0, **kwargs):
         super().__init__(*args, **kwargs)
-        self._ak_flip = AK_UPSIDE_DOWN if ak_flip is None else bool(ak_flip)   # box drawn upside down (180°)?
         self._ak_zikr = bool(ak_zikr)                       # print the dhikr above the box?
         self._ak_scale = float(ak_scale or 1.0)             # size of the whole box
         self._ak_tscale = float(ak_text_scale or 1.0)       # size of the text inside it
@@ -2362,7 +2270,7 @@ class _AnswerKeyCanvas(_canvas.Canvas):
                                   extra_top=AK_ZIKR_H if self._ak_zikr else 0, scale=sc)
 
         self.saveState()
-        if self._ak_flip:
+        if getattr(_TITLE_TLS, "flip", AK_UPSIDE_DOWN):
             self.translate(X + W / 2, Y + H / 2); self.rotate(180); self.translate(-(X + W / 2), -(Y + H / 2))
         self.translate(X, Y); self.scale(sc, sc)            # everything below is drawn at 100 % from (0, 0)
         x, y, w, h = 0, 0, W / sc, H / sc
@@ -2412,7 +2320,7 @@ class _AnswerKeyCanvas(_canvas.Canvas):
                                   self._ak_up_nudge_cm, self._ak_content_box,
                                   extra_top=AK_ZIKR_H if self._ak_zikr else 0, scale=sc)
         self.saveState()
-        if self._ak_flip:
+        if getattr(_TITLE_TLS, "flip", AK_UPSIDE_DOWN):
             self.translate(X + W / 2, Y + H / 2); self.rotate(180); self.translate(-(X + W / 2), -(Y + H / 2))
         self.translate(X, Y); self.scale(sc, sc)
         x, y, w, h = 0, 0, W / sc, H / sc
@@ -2498,7 +2406,7 @@ class _AnswerKeyCanvas(_canvas.Canvas):
             x_left, y_bottom = self._clamp_to_content(x_left, y_bottom, box_w, box_h)
 
         self.saveState()
-        if self._ak_flip:
+        if getattr(_TITLE_TLS, "flip", AK_UPSIDE_DOWN):
             cx_, cy_ = x_left + box_w / 2, y_bottom + box_h / 2
             self.translate(cx_, cy_); self.rotate(180); self.translate(-cx_, -cy_)
         self.setFillColor(fill_color)
@@ -2770,27 +2678,11 @@ def _atomic_split(block, availWidth, availHeight, parts, info):
         # reportlab refuses a plain "can't split" while this frame is still empty,
         # so ask for the frame break explicitly there
         return [FrameBreak(), block] if at_top else []
-    # Only the very top of the page's FIRST frame means "this block can't fit even on a fresh page".
-    # A later frame (the narrow one beside the answer box) is also empty at its top, yet the block
-    # still fits on the next page — it must move there whole, not be broken up (that left the
-    # leading separator line stranded at the bottom of the page).
-    at_page_top = at_top and (fr is None or getattr(fr, 'id', None) == info.get('_first'))
-    if not too_tall and not at_page_top and getattr(block, '_moves', 0) < 4:
+    if not too_tall and not at_top and getattr(block, '_moves', 0) < 4:
         block._moves = getattr(block, '_moves', 0) + 1   # try the next page(s), still in one piece
         return [PageBreak(), block]
     try:
-        # The leading Spacer / dashed separator / Spacer must never be left alone at the bottom of a
-        # frame while the content that follows them moves on: require room for them AND the start
-        # of the first real part (a few lines at most), otherwise they move on together.
-        k, lead_h = 0, 0
-        while k < len(parts) and isinstance(parts[k], (Spacer, _DashedSeparator)):
-            lead_h += parts[k].wrap(availWidth, 10 ** 6)[1] + (parts[k].getSpaceBefore() or 0) + (parts[k].getSpaceAfter() or 0)
-            k += 1
-        if k and k < len(parts):
-            lead_h += min(parts[k].wrap(availWidth, 10 ** 6)[1], 52)
-            first_h = lead_h
-        else:
-            first_h = parts[0].wrap(availWidth, 10 ** 6)[1]
+        first_h = parts[0].wrap(availWidth, 10 ** 6)[1]
     except Exception:
         first_h = 0
     if first_h > availHeight:
@@ -2897,19 +2789,6 @@ class _KeepOnPage(KeepTogether):
         if fr is not None and getattr(fr, 'id', None) != self._info.get('_last') and self._info.get('_last'):
             if aH < 2.0 * cm:                  # too little room left to start here: next frame
                 return [FrameBreak(), self] if getattr(fr, '_atTop', False) else []
-            # Flowing on into the next frame is fine only while the rest of the question still fits on
-            # THIS page; otherwise the question would end up cut across two pages — move it whole.
-            try:
-                need = sum(f.wrap(aW, 10 ** 6)[1] + (f.getSpaceBefore() or 0) + (f.getSpaceAfter() or 0)
-                           for f in self._content) * 1.10
-                rest = aH + (self._info.get('_after') or {}).get(getattr(fr, 'id', None), 0)
-                page_room = self._info.get('_page_room') or 0
-                at_page_top = bool(getattr(fr, '_atTop', False)) and getattr(fr, 'id', None) == self._info.get('_first')
-                if need > rest and need < page_room * 0.95 and not at_page_top and getattr(self, '_moves', 0) < 4:
-                    self._moves = getattr(self, '_moves', 0) + 1
-                    return [PageBreak(), self]
-            except Exception:
-                pass
             return list(self._content)
         return KeepTogether.split(self, aW, aH)
 
@@ -3076,10 +2955,6 @@ class _ZonedDoc(SimpleDocTemplate):
             f._reset()
         self.frame_tops[self.page] = [f._y1 + f._height - f._topPadding for f in frames]
         self.frame_tops['_last'] = frames[-1].id
-        self.frame_tops['_first'] = frames[0].id
-        _hs = [f._height - f._topPadding - f._bottomPadding for f in frames]
-        self.frame_tops['_after'] = {f.id: sum(_hs[i + 1:]) for i, f in enumerate(frames)}   # room in the frames still to come on this page
-        self.frame_tops['_page_room'] = sum(_hs)
         self.frame_tops['_fullh'] = H - 12      # height of an unzoned page's frame
         self.frame_tops['_maxh'] = max(f._height - f._topPadding - f._bottomPadding for f in frames)   # tallest frame on this page
 
@@ -3097,8 +2972,8 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
               show_written_answers: bool = True,
               zikr: bool = True,
               ak_scale: float = DEFAULT_AK_SCALE, ak_text_scale: float = DEFAULT_AK_TEXT_SCALE,
-              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None,
-              ak_flip: bool = None) -> BytesIO:
+              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None, ak_flip: bool = None) -> BytesIO:
+    _TITLE_TLS.flip = AK_UPSIDE_DOWN if ak_flip is None else ak_flip
     items = normalize_items_for_render(items)
     buffer = BytesIO()
     _TITLE_TLS.font = None
@@ -3291,13 +3166,6 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
         spaceBefore=8, spaceAfter=6,
     )
 
-    # Lines of one paragraph may be split across the frames of a page (full width above the answer box,
-    # narrower beside it): without this reportlab refuses to leave a lone first/last line behind and
-    # pushes the whole choice to the next frame, which leaves an odd empty gap in the middle of a question.
-    for _st in (Q_STYLE, OPT_STYLE, OPT_CORRECT, WRITTEN_TITLE, WRITTEN_BODY, WRITTEN_ANSWER, IMG_CAPTION):
-        _st.allowOrphans = 1
-        _st.allowWidows = 1
-
     _rtl_styles = {}
 
     def _rtl_style(style):
@@ -3419,7 +3287,7 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
                         block.append(Paragraph(f"[Image error: {pdf_safe_markup(str(e), font_name)}]", WRITTEN_BODY))
                 else:
                     block.append(w_title)
-                if show_written_answers:
+                if show_answers and show_written_answers:
                     if item.get("content"):
                         block.append(mk_para(item["content"], WRITTEN_ANSWER, bold=True, br=True))
                     if item.get("answer_image"):           # spoilered picture = the ANSWER (answered PDF only)
@@ -3514,7 +3382,7 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
                 ak_wall_gap_cm=ak_wall_gap_cm, ak_up_nudge_cm=ak_up_nudge_cm,
                 ak_box_w=AK_BOX_W,
                 ak_content_box=FRAME_BOX,
-                ak_theme=T, ak_zikr=zikr, ak_scale=ak_scale, ak_text_scale=ak_text_scale, ak_flip=ak_flip,
+                ak_theme=T, ak_zikr=zikr, ak_scale=ak_scale, ak_text_scale=ak_text_scale,
                 **kwargs,
             )
         zdoc.build(story,
@@ -3752,7 +3620,7 @@ def _dx_table_box(doc, after_par, rows, col_w, x_left, y_top, row_h, font, *, bo
     after_par._p.addnext(t)
     return tbl
 
-def _dx_box_image(pairs, style, *, wall_gap_cm, nudge_cm, up_nudge_cm, box_w_pt, content_box, theme, zikr=True, scale=1.0, text_scale=1.0, flip=None):
+def _dx_box_image(pairs, style, *, wall_gap_cm, nudge_cm, up_nudge_cm, box_w_pt, content_box, theme, zikr=True, scale=1.0, text_scale=1.0):
     """The per-page answer box (with its zikr) as a transparent PNG, drawn by the very same code
     as the PDF's box. Returns (png_stream, x_pt, y_top_pt, w_pt, h_pt) — position measured from the
     page's top-left corner — or None when it can't be rendered."""
@@ -3769,7 +3637,7 @@ def _dx_box_image(pairs, style, *, wall_gap_cm, nudge_cm, up_nudge_cm, box_w_pt,
                              ak_style=style, ak_nudge_cm=nudge_cm, ak_wall_gap_cm=wall_gap_cm,
                              ak_up_nudge_cm=up_nudge_cm, ak_box_w=box_w_pt,
                              ak_content_box=content_box, ak_theme=theme, ak_zikr=zikr,
-                             ak_scale=scale, ak_text_scale=text_scale, ak_flip=flip)
+                             ak_scale=scale, ak_text_scale=text_scale)
         c.showPage()
         c.save()
         SC = 4.0                                            # ≈ 290 dpi — crisp when printed
@@ -3802,7 +3670,7 @@ def _dx_box_image(pairs, style, *, wall_gap_cm, nudge_cm, up_nudge_cm, box_w_pt,
         return None
 
 def _dx_answer_box(doc, after_par, pairs, style, *, wall_gap_cm, nudge_cm, up_nudge_cm, box_w_pt, font="Calibri", font_path=None,
-                   content_box=None, theme=None, zikr=True, scale=1.0, text_scale=1.0, flip=None):
+                   content_box=None, theme=None, zikr=True, scale=1.0, text_scale=1.0):
     """Floating table = the per-page answer key. Anchored to the paragraph it follows, so it
     lands on that paragraph's page, at the same spot as the PDF's box (measured from the
     page's right edge / bottom edge). Fully editable in Word."""
@@ -3811,7 +3679,7 @@ def _dx_answer_box(doc, after_par, pairs, style, *, wall_gap_cm, nudge_cm, up_nu
     # Preferred: the box as a picture (looks exactly like the PDF's, can't be mangled by Word).
     pic = _dx_box_image(pairs, style, wall_gap_cm=wall_gap_cm, nudge_cm=nudge_cm, up_nudge_cm=up_nudge_cm,
                         box_w_pt=box_w_pt, content_box=content_box, theme=theme or THEMES[DEFAULT_THEME], zikr=zikr,
-                        scale=scale, text_scale=text_scale, flip=flip)
+                        scale=scale, text_scale=text_scale)
     if pic:
         stream, px, py, pw, ph = pic
         _dx_picture_run(after_par, stream, pw, ph, px, py, behind=False, rel_height=50)
@@ -3841,7 +3709,7 @@ def _dx_answer_box(doc, after_par, pairs, style, *, wall_gap_cm, nudge_cm, up_nu
     y_top = PAGE_H - (box_bottom + h)
     tw = lambda pt: int(round(pt * 20))
 
-    flip = AK_UPSIDE_DOWN if flip is None else bool(flip)
+    flip = AK_UPSIDE_DOWN
     if style == "column":
         from reportlab.pdfbase import pdfmetrics as _pm
         num_w = max(_pm.stringWidth(f"{q}.", FONT_NAME_BOLD, 13) for q, _ in pairs) + 14
@@ -3879,7 +3747,7 @@ def build_docx(items: list, doc_title: str = "questions", font_path: str = None,
                opt_gap_cm: float = DEFAULT_OPT_GAP_CM,
                show_written_answers: bool = True,
                zikr: bool = True,
-               ak_scale: float = DEFAULT_AK_SCALE, ak_text_scale: float = DEFAULT_AK_TEXT_SCALE, ak_flip: bool = None,
+               ak_scale: float = DEFAULT_AK_SCALE, ak_text_scale: float = DEFAULT_AK_TEXT_SCALE,
                theme: str = DEFAULT_THEME, q_num_color: str = None,
                **_ignored) -> BytesIO:
     from docx import Document
@@ -3964,7 +3832,7 @@ def build_docx(items: list, doc_title: str = "questions", font_path: str = None,
         if pend["box"]:
             _dx_answer_box(doc, p, pend["box"], ak_style, wall_gap_cm=ak_wall_gap_cm,
                            nudge_cm=ak_nudge_cm, up_nudge_cm=ak_up_nudge_cm, box_w_pt=AK_BOX_W, font=FONT, font_path=font_path,
-                           content_box=fbox, theme=T, zikr=zikr, scale=ak_scale, text_scale=ak_text_scale, flip=ak_flip)
+                           content_box=fbox, theme=T, zikr=zikr, scale=ak_scale, text_scale=ak_text_scale)
             pend["box"] = None
         return p
 
@@ -4124,7 +3992,7 @@ def build_docx(items: list, doc_title: str = "questions", font_path: str = None,
             add_text(p, title, size=12 * FS, bold=True, color=Q_TEXT_COLOR.lstrip("#"), rtl=trtl)
             if item.get("image"):
                 add_image(item["image"], keep_next=True)
-            if show_written_answers:
+            if show_answers and show_written_answers:
                 if item.get("content"):
                     c = _dx_clean(item["content"])
                     crtl = bool(_RTL_RE.search(c)) and _para_is_rtl(c)
@@ -4381,7 +4249,7 @@ async def _send_preview(context: ContextTypes.DEFAULT_TYPE, message, user_id: in
             ak_style=PDF_AK_STYLE.get(user_id, "grouped"),
             theme=PDF_THEME.get(user_id, DEFAULT_THEME), q_num_color=PDF_QNUM_COLOR.get(user_id), zikr=PDF_ZIKR.get(user_id, True),
             ak_scale=PDF_AK_SCALE.get(user_id, DEFAULT_AK_SCALE), ak_text_scale=PDF_AK_TEXT_SCALE.get(user_id, DEFAULT_AK_TEXT_SCALE),
-            ak_nudge_cm=ak_nudge_cm, font_size=font_size, ak_flip=PDF_AK_FLIP.get(user_id, AK_UPSIDE_DOWN),
+            ak_nudge_cm=ak_nudge_cm, font_size=font_size,
             top_margin_cm=top_margin_cm, ak_wall_gap_cm=ak_wall_gap_cm,
             ak_up_nudge_cm=ak_up_nudge_cm,
             cover_image_path=PDF_COVER_PATH.get(user_id),
@@ -5088,15 +4956,6 @@ async def _ask_title_font(context: ContextTypes.DEFAULT_TYPE, user_id: int, repl
 
 async def _font_files_received(context: ContextTypes.DEFAULT_TYPE, user_id: int, files: list, message) -> None:
     """`files` = [(label, usable_path)] from one uploaded font or a whole zip."""
-    # A Ramis Arabic font in the upload becomes the Arabic engine when ./fonts/ has none (joined letters).
-    ramis = [p for _l, p in files if _is_ramis_file(p)]
-    if ramis:
-        was_ready = RAMIS_READY
-        ok = await asyncio.to_thread(_ramis_adopt, ramis)
-        if ok and not was_ready:
-            await message.reply_text("✅ خط Ramis اتحمّل — الحروف العربي هتتوصل صح (واتحفظ في فولدر fonts).")
-        elif not ok:
-            await message.reply_text("⚠️ ملف Ramis ده مقدرتش أجهّزه للعربي — الحروف ممكن متتوصلش.")
     if AWAITING_FONT.get(user_id):
         if len(files) == 1:
             PDF_FONT_PATH[user_id] = files[0][1]
@@ -5878,25 +5737,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(MSG_EXPORT_EMPTY)
             return
         label = {(True,): " · answered", (False,): " · blank"}.get(versions, "")
-        asyncio.create_task(_run_export_job(context, query.message, user_id, kind, versions, items, name))
-
-    elif query.data == "cancel_export":
-        job = EXPORT_JOBS.get(user_id)
-        if job and not job["task"].done():
-            job["task"].cancel()
+        await query.message.reply_text(MSG_EXPORT_GENERATING.format(kind=kind + label, count=len(items)))
+        if kind == "PDF":
+            await _export_pdf_session(context, query.message, user_id, items, name, versions)
+        elif kind == "PPTX":
+            await _export_pptx_session(context, query.message, user_id, items, name, versions)
         else:
-            try:
-                await query.edit_message_text("ℹ️ مفيش توليد شغال دلوقتي.")
-            except Exception:
-                pass
-
-    elif query.data == "retry_export":
-        last = EXPORT_LAST.get(user_id)
-        if not last or not PDF_BUFFER.get(user_id):
-            await query.message.reply_text("⚠️ مفيش حاجة أعيدها — ابدأ التصدير من الأزرار تاني.")
-        else:
-            kind, versions, nm = last
-            asyncio.create_task(_run_export_job(context, query.message, user_id, kind, versions, PDF_BUFFER[user_id], PDF_NAMES.get(user_id, nm)))
+            await _export_docx_session(context, query.message, user_id, items, name, versions)
 
     elif query.data == "toggle_written":
         PDF_WRITTEN_SHOW[user_id] = not PDF_WRITTEN_SHOW.get(user_id, True)
@@ -5904,13 +5751,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_reply_markup(reply_markup=export_keyboard(user_id))
         except Exception as e:
             print("toggle_written refresh error:", e)
-
-    elif query.data == "toggle_flip":
-        PDF_AK_FLIP[user_id] = not PDF_AK_FLIP.get(user_id, AK_UPSIDE_DOWN)
-        try:
-            await query.edit_message_reply_markup(reply_markup=export_keyboard(user_id))
-        except Exception as e:
-            print("toggle_flip refresh error:", e)
 
     elif query.data == "toggle_zikr":
         PDF_ZIKR[user_id] = not PDF_ZIKR.get(user_id, True)
@@ -6310,6 +6150,7 @@ def _reset_pdf_session(user_id: int) -> None:
     _clear_clarify_queue(user_id)
     _clear_pending_edit(user_id)
     PDF_BUFFER.pop(user_id, None)
+    QUICK.pop(user_id, None)
     _PROGRESS_DIRTY.pop(user_id, None)
     PDF_NAMES.pop(user_id, None)
     AWAITING_NAME.pop(user_id, None)
@@ -6323,7 +6164,6 @@ def _reset_pdf_session(user_id: int) -> None:
     AWAITING_THEME.pop(user_id, None)
     AWAITING_QNUM_HEX.pop(user_id, None)
     PDF_QNUM_COLOR.pop(user_id, None)
-    PDF_AK_FLIP.pop(user_id, None)
     AWAITING_LAYOUT.pop(user_id, None)
     PDF_THEME.pop(user_id, None)
     PDF_ZIKR.pop(user_id, None)
@@ -6357,143 +6197,6 @@ def _reset_pdf_session(user_id: int) -> None:
     # here — unlike everything above, they're meant to stay remembered
     # across sessions (until /clear_cover, /clear_frame, or a bot restart).
 
-# ═══════════════════════════════════════════════════════════════
-# EXPORT JOB RUNNER — progress bar, 2-minute step timeout, cancel button, retry
-# ═══════════════════════════════════════════════════════════════
-import contextvars
-EXPORT_STEP_TIMEOUT = 120          # seconds allowed for each build step and each upload
-_EXP = contextvars.ContextVar("export_job_state", default=None)
-EXPORT_JOBS = {}                   # user_id -> {"task": Task, "state": dict}
-EXPORT_LAST = {}                   # user_id -> args of the last export (for 🔁 retry)
-
-async def _xbuild(fn, *args, **kwargs):
-    """Runs one (blocking) build in a thread, tracked by the progress bar, with the step timeout."""
-    st = _EXP.get()
-    if st:
-        st.update(phase="build", t0=time.time())
-    res = await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), EXPORT_STEP_TIMEOUT)
-    if st:
-        st["built"] += 1
-    return res
-
-async def _xsend(message, document=None, **kwargs):
-    """Uploads one file with the long (2-minute) network timeouts, tracked by the progress bar."""
-    st = _EXP.get()
-    if st:
-        try:
-            size = len(document.getvalue())
-        except Exception:
-            size = 500_000
-        st.update(phase="upload", t0=time.time(), size=size)
-    out = await message.reply_document(
-        document=document, read_timeout=EXPORT_STEP_TIMEOUT, write_timeout=EXPORT_STEP_TIMEOUT,
-        connect_timeout=30, pool_timeout=EXPORT_STEP_TIMEOUT, **kwargs)
-    if st:
-        st["sent"] += 1
-    return out
-
-def _progress_bar(pct: float, width: int = 12) -> str:
-    pct = max(0.0, min(1.0, pct))
-    n = int(round(pct * width))
-    return "▰" * n + "▱" * (width - n) + f" {int(pct * 100)}%"
-
-def _export_progress(st: dict) -> float:
-    n = max(1, st["n"])
-    now = time.time() - st.get("t0", time.time())
-    if st["phase"] == "build":
-        est = 6 + 0.35 * st.get("items", 10)
-        creep = min(0.92, 1 - math.exp(-now / est))
-        done = (st["built"] + creep) * 0.6 + st["sent"] * 0.4
-    elif st["phase"] == "upload":
-        est = max(3.0, st.get("size", 500_000) / 350_000)
-        creep = min(0.92, 1 - math.exp(-now / est))
-        done = st["built"] * 0.6 + (st["sent"] + creep) * 0.4
-    else:
-        done = st["built"] * 0.6 + st["sent"] * 0.4
-    return min(done / n, 0.99)
-
-def _export_status_text(st: dict, kind: str, count: int) -> str:
-    phase = {"build": "🛠 بجهّز الملف", "upload": "📤 برفع الملف"}.get(st["phase"], "⏳ بجهّز")
-    step = min(st["n"], (st["built"] if st["phase"] == "build" else st["sent"]) + 1)
-    el = int(time.time() - st["start"])
-    return (f"⏳ <b>جاري توليد {kind}</b> · {count} عنصر\n"
-            f"{_progress_bar(_export_progress(st))}\n"
-            f"{phase} ({step}/{st['n']}) · {el}ث")
-
-def _cancel_export_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data="cancel_export")]])
-
-def _retry_export_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔁 حاول تاني", callback_data="retry_export")]])
-
-async def _run_export_job(context, message, user_id: int, kind: str, versions: tuple, items: list, name: str) -> None:
-    """Generates + uploads an export with a live progress bar and a ❌ cancel button.
-    Each build / upload step gets up to 2 minutes; a timeout or failure is reported with a retry button."""
-    job = EXPORT_JOBS.get(user_id)
-    if job and not job["task"].done():
-        await message.reply_text("⏳ فيه ملف بيتولّد دلوقتي — استنى لحد ما يخلص أو دوس ❌ إلغاء.")
-        return
-    EXPORT_LAST[user_id] = (kind, versions, name)
-    st = dict(phase="build", t0=time.time(), start=time.time(), built=0, sent=0, n=len(versions), items=len(items), size=0)
-    status = await message.reply_text(_export_status_text(st, kind, len(items)),
-                                      parse_mode=ParseMode.HTML, reply_markup=_cancel_export_kb())
-
-    async def _work():
-        _EXP.set(st)
-        fn = {"PDF": _export_pdf_session, "PPTX": _export_pptx_session}.get(kind, _export_docx_session)
-        return await fn(context, message, user_id, items, name, versions)
-
-    task = asyncio.create_task(_work())
-    EXPORT_JOBS[user_id] = {"task": task, "state": st}
-
-    async def _tick():
-        last = ""
-        while not task.done():
-            await asyncio.sleep(2.0)
-            if task.done():
-                break
-            txt = _export_status_text(st, kind, len(items))
-            if txt != last:
-                last = txt
-                try:
-                    await status.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=_cancel_export_kb())
-                except Exception:
-                    pass
-    ticker = asyncio.create_task(_tick())
-    final, kb = None, None
-    try:
-        ok = await task
-        final = (f"✅ <b>تم</b> — {kind} اتبعت\n{_progress_bar(1.0)}" if ok is not False
-                 else "❌ <b>فشل التوليد</b> — التفاصيل في الرسالة اللي فوق.")
-        kb = None if ok is not False else _retry_export_kb()
-    except asyncio.CancelledError:
-        final, kb = "🚫 <b>اتلغى</b> — مفيش ملف اتبعت.", None
-    except asyncio.TimeoutError:
-        final = (f"⌛ <b>انتهت المهلة</b> — التوليد خد أكتر من {EXPORT_STEP_TIMEOUT} ثانية.\n"
-                 "جرّب تاني، أو قلل عدد الأسئلة/حجم الصور.")
-        kb = _retry_export_kb()
-    except TimedOut:
-        final = (f"⌛ <b>انتهت مهلة الرفع</b> ({EXPORT_STEP_TIMEOUT} ثانية) — النت أو سيرفر تليجرام بطيء.\n"
-                 "ممكن الملف يكون وصل، اتأكد من الشات، أو دوس 🔁.")
-        kb = _retry_export_kb()
-    except NetworkError as e:
-        final = f"📡 <b>فشل الرفع</b> — مشكلة في الاتصال.\n<code>{html.escape(str(e))[:200]}</code>"
-        kb = _retry_export_kb()
-    except Exception as e:
-        traceback.print_exc()
-        final = f"❌ <b>فشل</b>\n<code>{html.escape(str(e))[:300]}</code>"
-        kb = _retry_export_kb()
-    finally:
-        ticker.cancel()
-        EXPORT_JOBS.pop(user_id, None)
-    try:
-        await status.edit_text(final, parse_mode=ParseMode.HTML, reply_markup=kb)
-    except Exception:
-        try:
-            await message.reply_text(final, parse_mode=ParseMode.HTML, reply_markup=kb)
-        except Exception:
-            pass
-
 async def _export_pdf_session(context: ContextTypes.DEFAULT_TYPE, message, session_id: int,
                                items: list, name: str, versions: tuple = (True, False)) -> bool:
     """Builds the PDF from items and sends the requested version(s) via
@@ -6510,7 +6213,7 @@ async def _export_pdf_session(context: ContextTypes.DEFAULT_TYPE, message, sessi
         ak_style=PDF_AK_STYLE.get(session_id, "grouped"),
         theme=PDF_THEME.get(session_id, DEFAULT_THEME), q_num_color=PDF_QNUM_COLOR.get(session_id), zikr=PDF_ZIKR.get(session_id, True),
         ak_scale=PDF_AK_SCALE.get(session_id, DEFAULT_AK_SCALE), ak_text_scale=PDF_AK_TEXT_SCALE.get(session_id, DEFAULT_AK_TEXT_SCALE),
-        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM), ak_flip=PDF_AK_FLIP.get(session_id, AK_UPSIDE_DOWN),
+        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM),
         font_size=PDF_FONT_SIZE.get(session_id, DEFAULT_FONT_SIZE),
         top_margin_cm=PDF_TOP_MARGIN_CM.get(session_id, DEFAULT_TOP_MARGIN_CM),
         ak_wall_gap_cm=PDF_AK_WALL_GAP_CM.get(session_id, DEFAULT_AK_WALL_GAP_CM),
@@ -6524,10 +6227,8 @@ async def _export_pdf_session(context: ContextTypes.DEFAULT_TYPE, message, sessi
     built = []
     try:
         for show in versions:
-            data = await _xbuild(build_pdf, items, name, show_answers=show, **kw)
+            data = await asyncio.to_thread(build_pdf, items, name, show_answers=show, **kw)
             built.append((show, data))
-    except asyncio.TimeoutError:
-        raise                                  # reported by the job runner (⌛ message + retry)
     except Exception as e:
         print("PDF ERROR:", e)
         traceback.print_exc()
@@ -6537,7 +6238,7 @@ async def _export_pdf_session(context: ContextTypes.DEFAULT_TYPE, message, sessi
         )
         return False
     for show, data in built:
-        await _xsend(message,
+        await message.reply_document(
             document=data, filename=f"{safe}_{'answered' if show else 'blank'}.pdf",
             caption=MSG_PDF_CAPTION.format(count=len(items), name=name,
                                             label=LABEL_ANSWERED if show else LABEL_BLANK,
@@ -6558,7 +6259,7 @@ async def _export_pptx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
         ak_style=PDF_AK_STYLE.get(session_id, "grouped"),
         theme=PDF_THEME.get(session_id, DEFAULT_THEME), q_num_color=PDF_QNUM_COLOR.get(session_id), zikr=PDF_ZIKR.get(session_id, True),
         ak_scale=PDF_AK_SCALE.get(session_id, DEFAULT_AK_SCALE), ak_text_scale=PDF_AK_TEXT_SCALE.get(session_id, DEFAULT_AK_TEXT_SCALE),
-        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM), ak_flip=PDF_AK_FLIP.get(session_id, AK_UPSIDE_DOWN),
+        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM),
         font_size=PDF_FONT_SIZE.get(session_id, DEFAULT_FONT_SIZE),
         top_margin_cm=PDF_TOP_MARGIN_CM.get(session_id, DEFAULT_TOP_MARGIN_CM),
         ak_wall_gap_cm=PDF_AK_WALL_GAP_CM.get(session_id, DEFAULT_AK_WALL_GAP_CM),
@@ -6571,12 +6272,10 @@ async def _export_pptx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
     try:
         built = []
         for show in versions:
-            built.append((show, await _xbuild(build_pptx, items, name, show_answers=show, **kw)))
+            built.append((show, await asyncio.to_thread(build_pptx, items, name, show_answers=show, **kw)))
     except ImportError:
         await message.reply_text("❌ مكتبة python-pptx مش متسطّبة على السيرفر. نزّلها بـ: pip install python-pptx")
         return False
-    except asyncio.TimeoutError:
-        raise                                  # reported by the job runner (⌛ message + retry)
     except Exception as e:
         print("PPTX ERROR:", e)
         traceback.print_exc()
@@ -6586,7 +6285,7 @@ async def _export_pptx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
         )
         return False
     for show, data in built:
-        await _xsend(message,
+        await message.reply_document(
             document=data, filename=f"{safe}_{'answered' if show else 'blank'}.pptx",
             caption=f"📊 <b>{html.escape(name)}</b> · {len(items)} · {LABEL_ANSWERED if show else LABEL_BLANK}",
             parse_mode=ParseMode.HTML,
@@ -6612,7 +6311,7 @@ async def _export_docx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
     )
     ak_kw = dict(
         ak_style=PDF_AK_STYLE.get(session_id, "grouped"),
-        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM), ak_flip=PDF_AK_FLIP.get(session_id, AK_UPSIDE_DOWN),
+        ak_nudge_cm=PDF_AK_NUDGE_CM.get(session_id, DEFAULT_AK_NUDGE_CM),
         ak_wall_gap_cm=PDF_AK_WALL_GAP_CM.get(session_id, DEFAULT_AK_WALL_GAP_CM),
         ak_up_nudge_cm=PDF_AK_UP_NUDGE_CM.get(session_id, DEFAULT_AK_UP_NUDGE_CM),
         ak_scale=PDF_AK_SCALE.get(session_id, DEFAULT_AK_SCALE),
@@ -6642,12 +6341,10 @@ async def _export_docx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
     try:
         built = []
         for show in versions:
-            built.append((show, await _xbuild(_make, show)))
+            built.append((show, await asyncio.to_thread(_make, show)))
     except ImportError:
         await message.reply_text("❌ مكتبة python-docx مش متسطّبة على السيرفر. نزّلها بـ: pip install python-docx")
         return False
-    except asyncio.TimeoutError:
-        raise                                  # reported by the job runner (⌛ message + retry)
     except Exception as e:
         print("DOCX ERROR:", e)
         traceback.print_exc()
@@ -6657,7 +6354,7 @@ async def _export_docx_session(context: ContextTypes.DEFAULT_TYPE, message, sess
         )
         return False
     for show, data in built:
-        await _xsend(message,
+        await message.reply_document(
             document=data, filename=f"{safe}_{'answered' if show else 'blank'}.docx",
             caption=MSG_DOCX_CAPTION.format(count=len(items), name=html.escape(name),
                                              label=LABEL_ANSWERED if show else LABEL_BLANK,
@@ -6683,7 +6380,8 @@ async def pdf_generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(MSG_PDF_EMPTY)
         return
     name = PDF_NAMES.get(user_id, "questions")
-    await _run_export_job(context, update.message, user_id, "PDF", (True, False), items, name)
+    await update.message.reply_text(MSG_PDF_GENERATING.format(count=len(items)))
+    await _export_pdf_session(context, update.message, user_id, items, name)
 
 async def docx_generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_chat.id
@@ -6692,7 +6390,8 @@ async def docx_generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(MSG_PDF_EMPTY)
         return
     name = PDF_NAMES.get(user_id, "questions")
-    await _run_export_job(context, update.message, user_id, "DOCX", (True, False), items, name)
+    await update.message.reply_text(MSG_EXPORT_GENERATING.format(kind="DOCX", count=len(items)))
+    await _export_docx_session(context, update.message, user_id, items, name)
 
 async def pdf_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_chat.id
@@ -6766,9 +6465,177 @@ async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════
 # START / HELP
 # ═══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════
+# 📄 LECTURE IMPORT — the quiz bot sends a lecture zip over bot-to-bot messaging.
+# Env: QUIZ_BOT_USERNAME (only that bot's files are accepted).
+# ═══════════════════════════════════════════════════════════════
+QUIZ_BOT_USERNAME = os.environ.get("QUIZ_BOT_USERNAME", "TheQuizicianBot").lstrip("@")
+QUICK             = {}   # user_id -> the lecture PDF being set up
+QUICK_CAPTIONS = (
+    "افتح على مسؤوليتك الشخصية",
+    "لو لقيت غلطة اعمل نفسك مش واخد بالك",
+    "موسوعة في هيئة PDF",
+    "نفس عميق",
+    "منك لله يا اللي في بالي",
+    "محتوى حصري ومؤلم",
+    "اضغط هنا لتدمير ما تبقى من خلايا مخك",
+    "المادة دي محتاجة معجزة مش PDF",
+    "I put the 'pro' in procrastination.",
+    "Never put off till tomorrow what you can do the day after tomorrow.",
+)
+
+def _quick_dir(user_id: int) -> str:
+    return os.path.join(BRANDING_BASE_DIR, str(user_id), "quick")
+WAITING_LECTURE   = {}   # user_id -> zip bytes, until the student has pressed Start here
+
+def _unpack_lecture(raw: bytes, user_id: int):
+    img_dir = _quick_dir(user_id)
+    shutil.rmtree(img_dir, ignore_errors=True)
+    os.makedirs(img_dir, exist_ok=True)
+    with zipfile.ZipFile(BytesIO(raw)) as zf:
+        data = json.loads(zf.read("lecture.json").decode("utf-8"))
+        if "template.pdf" in zf.namelist():   # this year's cover + frame
+            with open(os.path.join(img_dir, "template.pdf"), "wb") as f:
+                f.write(zf.read("template.pdf"))
+        for item in data["items"]:
+            if item["type"] == "mcq":
+                item["options"] = [f"{string.ascii_uppercase[i]}) {strip_leading_letter_prefix(o)}"
+                                   for i, o in enumerate(item["options"])]
+            for field in ("image", "answer_image"):
+                if item.get(field):
+                    path = os.path.join(img_dir, os.path.basename(item[field]))
+                    with open(path, "wb") as f:
+                        f.write(zf.read(item[field]))
+                    item[field] = path
+    return data["name"], data["items"]
+
+async def _begin_import(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    """Starts the PDF setup for a waiting lecture. If the student never pressed Start here,
+    Telegram refuses the message and the lecture stays waiting."""
+    raw = WAITING_LECTURE.get(user_id)
+    if raw is None:
+        return
+    try:
+        await context.bot.send_chat_action(user_id, "typing")
+    except (BadRequest, Forbidden):
+        return
+    WAITING_LECTURE.pop(user_id, None)
+    SLEEPING.discard(user_id)
+    name, items = _unpack_lecture(raw, user_id)
+    template = os.path.join(_quick_dir(user_id), "template.pdf")
+    QUICK[user_id] = {"name": name, "items": items, "step": "choose", "cover": None, "frame": None,
+                      "template": template if os.path.exists(template) else None}
+    await context.bot.send_message(user_id, "حابب تغير الCover والFrame؟", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("أستخدم الأساسي", callback_data="qk:default")],
+        [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qk:own")],
+    ]))
+
+async def _quick_template(user_id: int, pdf_path: str, st: dict) -> None:
+    """Page 1 of the PDF -> cover, page 2 -> frame."""
+    out = [os.path.join(_quick_dir(user_id), n) for n in ("cover.png", "frame.png")]
+    count, _ = await asyncio.to_thread(_render_pdf_pages, pdf_path, [0, 1], out)
+    st["cover"], st["frame"] = (out[0] if count >= 1 else None), (out[1] if count >= 2 else None)
+
+async def _quick_ask_box(context, user_id: int) -> None:
+    QUICK[user_id]["step"] = "box"
+    await context.bot.send_message(user_id, "صندوق الإجابات: مقلوب ولا عادي؟", reply_markup=InlineKeyboardMarkup([[
+        InlineKeyboardButton("مقلوب", callback_data="qk:flip"),
+        InlineKeyboardButton("عادي", callback_data="qk:normal"),
+    ]]))
+
+async def quick_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    st = QUICK.get(user_id)
+    action = query.data.split(":")[1]
+    if st and st["step"] == "choose" and action in ("default", "own"):
+        await query.edit_message_reply_markup(reply_markup=None)
+        if action == "own":
+            st["step"] = "files"
+            await context.bot.send_message(user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم")
+            if st["template"]:
+                with open(st["template"], "rb") as f:
+                    await context.bot.send_document(user_id, document=f, filename="template.pdf")
+        else:
+            if st["template"]:
+                await _quick_template(user_id, st["template"], st)
+            await _quick_ask_box(context, user_id)
+    elif st and st["step"] == "box" and action in ("flip", "normal"):
+        st["step"] = "building"
+        await query.edit_message_reply_markup(reply_markup=None)
+        await _quick_build(context, user_id, st, action == "flip")
+    raise ApplicationHandlerStop
+
+async def _quick_dots(context, user_id: int) -> None:
+    msg = await context.bot.send_message(user_id, "حالا يا جميل")
+    for n in (1, 2, 3):
+        await asyncio.sleep(0.8)
+        await msg.edit_text("حالا يا جميل" + " ." * n)
+
+async def _quick_build(context, user_id: int, st: dict, flip: bool) -> None:
+    font = BUNDLED_FONTS["Ramis Arabic"]
+    build = asyncio.create_task(asyncio.to_thread(
+        build_pdf, st["items"], st["name"], font_path=font["regular"], font_bold_path=font["bold"],
+        ak_style="column", ak_flip=flip, show_answers=False,
+        cover_image_path=st["cover"], bg_image_path=st["frame"]))
+    try:
+        await _quick_dots(context, user_id)
+        data = await build
+        safe = re.sub(r"[^\w\s\-]", "", st["name"]).strip().replace(" ", "_") or "lecture"
+        await context.bot.send_document(user_id, document=data, filename=f"{safe}.pdf",
+                                        caption=random.choice(QUICK_CAPTIONS))
+        QUICK.pop(user_id, None)
+    except Exception as e:
+        print("QUICK PDF ERROR:", e)
+        traceback.print_exc()
+        st["step"] = "choose"
+        await context.bot.send_message(user_id, "⚠️ حصلت مشكلة، ارجع لكويزي ودوس على الزرار تاني.")
+
+class _QuickFilesFilter(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return QUICK.get(message.chat_id, {}).get("step") == "files"
+
+async def quick_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user_id = message.chat_id
+    st, doc = QUICK[user_id], message.document
+    media = message.photo[-1] if message.photo else doc
+    try:
+        is_pdf = bool(doc and doc.mime_type == "application/pdf")
+        slot = "frame" if st["cover"] else "cover"
+        path = os.path.join(_quick_dir(user_id), "own.pdf" if is_pdf else f"own_{slot}.jpg")
+        tg_file = await context.bot.get_file(media.file_id)
+        await tg_file.download_to_drive(path)
+        if is_pdf:
+            await _quick_template(user_id, path, st)
+            await _quick_ask_box(context, user_id)
+        else:
+            st[slot] = path
+            if slot == "frame":
+                await _quick_ask_box(context, user_id)
+    except Exception as e:
+        print("QUICK FILES ERROR:", e)
+        await message.reply_text("⚠️ معرفتش أقرا الملف ده، ابعته تاني.")
+    raise ApplicationHandlerStop
+
+async def receive_lecture(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        kind, user_id = (update.message.caption or "").split(":")
+        if kind == "lecture":
+            tg_file = await context.bot.get_file(update.message.document.file_id)
+            WAITING_LECTURE[int(user_id)] = bytes(await tg_file.download_as_bytearray())
+            await _begin_import(context, int(user_id))
+    except Exception as e:
+        print("LECTURE IMPORT ERROR:", e)
+    raise ApplicationHandlerStop   # never treat the other bot's message as student input
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     SLEEPING.discard(chat_id)
+    if chat_id in WAITING_LECTURE:
+        await _begin_import(context, chat_id)
+        return
     await update.message.reply_text(
         f"{quizzy_block(QUIZZY_WELCOME_ART, random.choice(QUIZZY_WELCOME_LINES))}\n\n"
         "📄 <b>أنا كارديكال، بس تقدر تناديني كاردي 😉 </b>\n\n"
@@ -7297,38 +7164,6 @@ async def _post_init(application) -> None:
         print("Menu commands + menu button set.")
     except Exception as e:
         print("Could not set the menu commands:", e)
-    await _notify_admin(application.bot, _startup_report())
-
-ADMIN_NOTIFY_ID = int(os.environ.get("ADMIN_NOTIFY_ID", "940770584"))
-
-def _startup_report() -> str:
-    """The "bot restarted" message: what loaded, what is missing — so there is no need to read host logs."""
-    def mark(ok): return "✅" if ok else "❌"
-    ramis_files = []
-    try:
-        ramis_files = sorted(f for f in os.listdir(FONTS_DIR) if "ramis" in f.lower())
-    except Exception:
-        pass
-    lines = ["🔄 <b>البوت اتعمله restart</b>", ""]
-    lines.append(f"{mark(RAMIS_READY)} Ramis Medium (الاختيارات + العربي): " + ("اتحمّل" if RAMIS_READY else "<b>مش لاقيه</b> — العربي هيطلع من غير وصل"))
-    lines.append(f"{mark(RAMIS_XB_READY)} Ramis ExtraBold (الأسئلة): " + ("اتحمّل" if RAMIS_XB_READY else "مش لاقيه — الأسئلة بنفس وزن الاختيارات"))
-    lines.append(f"{mark(TITLE_FONT_OK)} خط العنوان (The Bomb Sound): " + ("موجود" if TITLE_FONT_OK else "مش موجود — بيستخدم الخط الأسود البديل"))
-    lines.append(f"📁 فولدر الخطوط: <code>{html.escape(FONTS_DIR)}</code> — " + (html.escape(", ".join(ramis_files)) if ramis_files else "مفيش ملفات Ramis جواه"))
-    if MISSING_PACKAGES:
-        lines.append(f"❌ باكدجات ناقصة: <code>{html.escape(', '.join(MISSING_PACKAGES))}</code> — ضيفها في requirements.txt")
-    else:
-        lines.append("✅ كل الباكدجات متسطبة")
-    presets = [n for n, d in BUNDLED_FONTS.items() if d.get("regular")]
-    lines.append("🔤 خطوط جاهزة: " + (html.escape("، ".join(presets)) if presets else "مفيش"))
-    return "\n".join(lines)
-
-async def _notify_admin(bot, text: str) -> None:
-    try:
-        await bot.send_message(chat_id=ADMIN_NOTIFY_ID, text=text[:4000], parse_mode=ParseMode.HTML)
-    except Exception as e:
-        print("Could not notify the admin:", e)
-
-_LAST_ERROR_NOTIFY = [0.0]
 
 # ═══════════════════════════════════════════════════════════════
 # GLOBAL ERROR HANDLER — no ERROR_LOG_GROUP_ID channel here (that whole
@@ -7338,11 +7173,6 @@ _LAST_ERROR_NOTIFY = [0.0]
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     print("UNHANDLED ERROR:", context.error)
     traceback.print_exception(type(context.error), context.error, context.error.__traceback__)
-    # Tell the admin too (at most one message a minute, so a flood of errors can't spam the chat).
-    if time.time() - _LAST_ERROR_NOTIFY[0] > 60:
-        _LAST_ERROR_NOTIFY[0] = time.time()
-        tb = "".join(traceback.format_exception(type(context.error), context.error, context.error.__traceback__))[-900:]
-        await _notify_admin(context.bot, f"⚠️ <b>Unhandled error</b>\n<code>{html.escape(tb)}</code>")
 
 # ═══════════════════════════════════════════════════════════════
 # MAIN
@@ -7368,6 +7198,10 @@ app = (
 app.add_error_handler(global_error_handler)
 
 app.add_handler(CommandHandler("start",        start))
+if QUIZ_BOT_USERNAME:
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.User(username=QUIZ_BOT_USERNAME), receive_lecture), group=-1)
+app.add_handler(CallbackQueryHandler(quick_button, pattern=r"^qk:"), group=-2)
+app.add_handler(MessageHandler(_QuickFilesFilter() & (filters.PHOTO | filters.Document.PDF | filters.Document.IMAGE), quick_files), group=-2)
 app.add_handler(CommandHandler("c",            commands_cmd))
 app.add_handler(CommandHandler("how_to_use",   how_to_use_cmd))
 app.add_handler(CommandHandler("cancel",       cancel_cmd))
