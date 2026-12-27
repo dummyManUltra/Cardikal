@@ -2122,6 +2122,8 @@ def _ak_box_rect(style, n, clip_w, wall_gap_cm, nudge_cm, up_nudge_cm, content_b
     w, h = w * scale, h * scale                          # the user's box-size setting
     x = A4[0] - wall_gap_cm * cm - nudge_cm * cm - w
     y = 2.1 * cm + up_nudge_cm * cm
+    if content_box and getattr(_TITLE_TLS, "auto_box", False):
+        x, y = content_box[2] - 0.3 * cm - w, content_box[1] + 0.3 * cm
     if content_box:                                # keep the box fully inside the frame's white area
         m = 0.15 * cm
         x = max(content_box[0] + m, min(x, content_box[2] - m - w))
@@ -2592,8 +2594,9 @@ class _OutlinedTitle(Flowable):
 # ═══════════════════════════════════════════════════════════════
 FRAME_FIT_PAD_CM   = 0.4     # breathing room kept between the content and the white area's edge
 FRAME_FIT_MIN_AREA = 0.20    # a "white area" smaller than this share of the page isn't a real card → ignore
-FRAME_WHITE_MIN    = 238     # every colour channel at/above this counts as white
-FRAME_GRID_W       = 200     # analysis resolution (columns); rows follow the A4 ratio
+FRAME_LIGHT_MIN    = 200     # "paper": every channel at least this (white, cream, pastel)...
+FRAME_EDGE_MAX     = 12      # ...and no sharp step to a neighbouring cell (borders and lines have one)
+FRAME_GRID_W       = 400     # analysis resolution (columns); rows follow the A4 ratio
 _FRAME_BOX_CACHE: dict = {}
 
 def _largest_true_rect(grid, W, H):
@@ -2642,7 +2645,13 @@ def detect_frame_content_box(path):
         GH = int(round(GW * A4[1] / A4[0]))
         box_filter = getattr(getattr(Image, "Resampling", Image), "BOX")
         px = list(flat.resize((GW, GH), box_filter).getdata())
-        grid = [[1 if min(px[y * GW + x][:3]) >= FRAME_WHITE_MIN else 0 for x in range(GW)] for y in range(GH)]
+        grid = [[1 if min(px[y * GW + x][:3]) >= FRAME_LIGHT_MIN else 0 for x in range(GW)] for y in range(GH)]
+        for y in range(GH):   # rule out lines: mark both sides of every sharp colour step
+            for x in range(GW):
+                here = px[y * GW + x]
+                for nx, ny in ((x + 1, y), (x, y + 1)):
+                    if nx < GW and ny < GH and max(abs(a - b) for a, b in zip(here, px[ny * GW + nx])) > FRAME_EDGE_MAX:
+                        grid[y][x] = grid[ny][nx] = 0
         area, gx0, gy0, gx1, gy1 = _largest_true_rect(grid, GW, GH)
         result = None
         if area / float(GW * GH) >= FRAME_FIT_MIN_AREA:
@@ -2972,7 +2981,8 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
               show_written_answers: bool = True,
               zikr: bool = True,
               ak_scale: float = DEFAULT_AK_SCALE, ak_text_scale: float = DEFAULT_AK_TEXT_SCALE,
-              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None, ak_flip: bool = None, written_answers: bool = False) -> BytesIO:
+              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None, ak_flip: bool = None, written_answers: bool = False, auto_box: bool = False) -> BytesIO:
+    _TITLE_TLS.auto_box = auto_box
     _TITLE_TLS.written_answers = written_answers   # print written answers even in a blank PDF
     _TITLE_TLS.flip = AK_UPSIDE_DOWN if ak_flip is None else ak_flip
     items = normalize_items_for_render(items)
@@ -6510,13 +6520,13 @@ def _unpack_lecture(raw: bytes, user_id: int):
                     with open(path, "wb") as f:
                         f.write(zf.read(item[field]))
                     item[field] = path
-    return data["name"], data["items"], bool(data.get("flip"))
+    return data["name"], data["items"], bool(data.get("flip")), data.get("theme") or DEFAULT_THEME
 
 async def _build_lecture(context: ContextTypes.DEFAULT_TYPE, raw: bytes, user_id: int) -> None:
     """Builds the PDF and sends it back to the quiz bot, which passes it to the student."""
     quiz_bot = f"@{QUIZ_BOT_USERNAME}"
     try:
-        name, items, flip = _unpack_lecture(raw, user_id)
+        name, items, flip, theme = _unpack_lecture(raw, user_id)
         folder = _quick_dir(user_id)
         have = lambda n: os.path.join(folder, n) if os.path.exists(os.path.join(folder, n)) else None
         cover, frame = have("cover.jpg"), have("frame.jpg")
@@ -6527,7 +6537,7 @@ async def _build_lecture(context: ContextTypes.DEFAULT_TYPE, raw: bytes, user_id
         font = BUNDLED_FONTS["Ramis Arabic"]
         data = await asyncio.to_thread(
             build_pdf, items, name, font_path=font["regular"], font_bold_path=font["bold"],
-            ak_style="column", ak_flip=flip, show_answers=False, written_answers=True,
+            ak_style="column", ak_flip=flip, theme=theme, show_answers=False, written_answers=True, auto_box=True,
             cover_image_path=cover, bg_image_path=frame)
         safe = re.sub(r"[^\w\s\-]", "", name).strip().replace(" ", "_") or "lecture"
         await context.bot.send_document(quiz_bot, document=data, filename=f"{safe}.pdf", caption=f"pdf:{user_id}")
