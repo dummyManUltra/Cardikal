@@ -2972,7 +2972,8 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
               show_written_answers: bool = True,
               zikr: bool = True,
               ak_scale: float = DEFAULT_AK_SCALE, ak_text_scale: float = DEFAULT_AK_TEXT_SCALE,
-              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None, ak_flip: bool = None) -> BytesIO:
+              theme: str = DEFAULT_THEME, title_font_path: str = None, q_num_color: str = None, ak_flip: bool = None, written_answers: bool = False) -> BytesIO:
+    _TITLE_TLS.written_answers = written_answers   # print written answers even in a blank PDF
     _TITLE_TLS.flip = AK_UPSIDE_DOWN if ak_flip is None else ak_flip
     items = normalize_items_for_render(items)
     buffer = BytesIO()
@@ -3287,7 +3288,7 @@ def build_pdf(items: list, doc_title: str = "questions", font_path: str = None,
                         block.append(Paragraph(f"[Image error: {pdf_safe_markup(str(e), font_name)}]", WRITTEN_BODY))
                 else:
                     block.append(w_title)
-                if show_answers and show_written_answers:
+                if (show_answers and show_written_answers) or getattr(_TITLE_TLS, "written_answers", False):
                     if item.get("content"):
                         block.append(mk_para(item["content"], WRITTEN_ANSWER, bold=True, br=True))
                     if item.get("answer_image"):           # spoilered picture = the ANSWER (answered PDF only)
@@ -3992,7 +3993,7 @@ def build_docx(items: list, doc_title: str = "questions", font_path: str = None,
             add_text(p, title, size=12 * FS, bold=True, color=Q_TEXT_COLOR.lstrip("#"), rtl=trtl)
             if item.get("image"):
                 add_image(item["image"], keep_next=True)
-            if show_answers and show_written_answers:
+            if (show_answers and show_written_answers) or getattr(_TITLE_TLS, "written_answers", False):
                 if item.get("content"):
                     c = _dx_clean(item["content"])
                     crtl = bool(_RTL_RE.search(c)) and _para_is_rtl(c)
@@ -6509,7 +6510,7 @@ async def _build_lecture(context: ContextTypes.DEFAULT_TYPE, raw: bytes, user_id
         font = BUNDLED_FONTS["Ramis Arabic"]
         data = await asyncio.to_thread(
             build_pdf, items, name, font_path=font["regular"], font_bold_path=font["bold"],
-            ak_style="column", ak_flip=flip, show_answers=False,
+            ak_style="column", ak_flip=flip, show_answers=False, written_answers=True,
             cover_image_path=cover, bg_image_path=frame)
         safe = re.sub(r"[^\w\s\-]", "", name).strip().replace(" ", "_") or "lecture"
         await context.bot.send_document(quiz_bot, document=data, filename=f"{safe}.pdf", caption=f"pdf:{user_id}")
