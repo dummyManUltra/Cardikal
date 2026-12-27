@@ -6473,6 +6473,24 @@ QUIZ_BOT_USERNAME = os.environ.get("QUIZ_BOT_USERNAME", "TheQuizicianBot").lstri
 def _quick_dir(user_id: int) -> str:
     return os.path.join(BRANDING_BASE_DIR, str(user_id), "quick")
 
+# the quiz bot's own "📋 السؤال:" heading, saved along with some case texts
+_CASE_HEADER_RE = re.compile(r"^[ \t]*(?:📋|\[list\])[ \t]*(?:تكملة[ \t]+)?السؤال[ \t]*:[ \t]*", re.M)
+
+def _lecture_mcq(item: dict) -> None:
+    """Same rule as forwarding polls here by hand: a bare-letters poll ("." with A/B/C/D)
+    takes its real question and choices from the case text in front of it."""
+    case = _CASE_HEADER_RE.sub("", item.pop("case", "")).strip()
+    options = item["options"]
+    if (case and len((item["q"] or "").strip(" .·-—_")) <= 3
+            and all(_LETTER_ONLY_OPT_RE.match(o or "") for o in options)):
+        parsed = _parse_text_question(case)
+        if parsed and len(parsed[1]) == len(options):
+            item["q"], options = parsed
+            case = ""
+    if case:
+        item["case"] = case
+    item["options"] = [f"{string.ascii_uppercase[i]}) {strip_leading_letter_prefix(o)}" for i, o in enumerate(options)]
+
 def _unpack_lecture(raw: bytes, user_id: int):
     img_dir = _quick_dir(user_id)
     shutil.rmtree(img_dir, ignore_errors=True)
@@ -6485,8 +6503,7 @@ def _unpack_lecture(raw: bytes, user_id: int):
                     f.write(zf.read(member))
         for item in data["items"]:
             if item["type"] == "mcq":
-                item["options"] = [f"{string.ascii_uppercase[i]}) {strip_leading_letter_prefix(o)}"
-                                   for i, o in enumerate(item["options"])]
+                _lecture_mcq(item)
             for field in ("image", "answer_image"):
                 if item.get(field):
                     path = os.path.join(img_dir, os.path.basename(item[field]))
